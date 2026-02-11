@@ -35,8 +35,6 @@ import java.util.regex.Pattern;
 
 import org.apache.accumulo.core.client.admin.TableOperations;
 import org.apache.accumulo.core.conf.ConfigurationObserver;
-import org.apache.accumulo.core.conf.ConfigurationTypeHelper;
-import org.apache.accumulo.core.conf.Property;
 import org.apache.accumulo.core.data.TableId;
 import org.apache.accumulo.core.dataImpl.KeyExtent;
 import org.apache.accumulo.core.master.thrift.TableInfo;
@@ -53,7 +51,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.google.common.collect.HashMultimap;
-import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Multimap;
 
@@ -84,36 +81,29 @@ import com.google.common.collect.Multimap;
  */
 public class HostRegexTableLoadBalancer extends TableLoadBalancer implements ConfigurationObserver {
 
-  private static final String PROP_PREFIX = Property.TABLE_ARBITRARY_PROP_PREFIX.getKey();
-
   private static final Logger LOG = LoggerFactory.getLogger(HostRegexTableLoadBalancer.class);
-  public static final String HOST_BALANCER_PREFIX = PROP_PREFIX + "balancer.host.regex.";
-  public static final String HOST_BALANCER_OOB_CHECK_KEY =
-      PROP_PREFIX + "balancer.host.regex.oob.period";
-  private static final String HOST_BALANCER_OOB_DEFAULT = "5m";
-  public static final String HOST_BALANCER_REGEX_USING_IPS_KEY =
-      PROP_PREFIX + "balancer.host.regex.is.ip";
-  public static final String HOST_BALANCER_REGEX_MAX_MIGRATIONS_KEY =
-      PROP_PREFIX + "balancer.host.regex.concurrent.migrations";
-  private static final int HOST_BALANCER_REGEX_MAX_MIGRATIONS_DEFAULT = 250;
-  protected static final String DEFAULT_POOL = "HostTableLoadBalancer.ALL";
-  private static final int DEFAULT_OUTSTANDING_MIGRATIONS = 0;
-  public static final String HOST_BALANCER_OUTSTANDING_MIGRATIONS_KEY =
-      PROP_PREFIX + "balancer.host.regex.max.outstanding.migrations";
 
-  protected long oobCheckMillis =
-      ConfigurationTypeHelper.getTimeInMillis(HOST_BALANCER_OOB_DEFAULT);
+  public static final String HOST_BALANCER_PREFIX =
+      HostRegexTableLoadBalancerConfiguration.HOST_BALANCER_PREFIX;
+  public static final String HOST_BALANCER_OOB_CHECK_KEY =
+      HostRegexTableLoadBalancerConfiguration.HOST_BALANCER_OOB_CHECK_KEY;
+  public static final String HOST_BALANCER_REGEX_USING_IPS_KEY =
+      HostRegexTableLoadBalancerConfiguration.HOST_BALANCER_REGEX_USING_IPS_KEY;
+  public static final String HOST_BALANCER_REGEX_MAX_MIGRATIONS_KEY =
+      HostRegexTableLoadBalancerConfiguration.HOST_BALANCER_REGEX_MAX_MIGRATIONS_KEY;
+  protected static final String DEFAULT_POOL = HostRegexTableLoadBalancerPools.DEFAULT_POOL;
+  public static final String HOST_BALANCER_OUTSTANDING_MIGRATIONS_KEY =
+      HostRegexTableLoadBalancerConfiguration.HOST_BALANCER_OUTSTANDING_MIGRATIONS_KEY;
 
   private static final long ONE_HOUR = 60 * 60 * 1000;
   private static final Set<KeyExtent> EMPTY_MIGRATIONS = Collections.emptySet();
 
-  private volatile Map<TableId,String> tableIdToTableName = null;
-  private volatile Map<String,Pattern> poolNameToRegexPattern = null;
+  private volatile HostRegexTableLoadBalancerConfiguration configuration =
+      new HostRegexTableLoadBalancerConfiguration();
+  private final HostRegexTableLoadBalancerPools pools =
+      new HostRegexTableLoadBalancerPools(this::getNameFromIp);
+
   private volatile long lastOOBCheck = System.currentTimeMillis();
-  private volatile boolean isIpBasedRegex = false;
-  private Map<String,SortedMap<TServerInstance,TabletServerStatus>> pools = new HashMap<>();
-  private volatile int maxTServerMigrations = HOST_BALANCER_REGEX_MAX_MIGRATIONS_DEFAULT;
-  private volatile int maxOutstandingMigrations = DEFAULT_OUTSTANDING_MIGRATIONS;
   private final Map<KeyExtent,TabletMigration> migrationsFromLastPass = new HashMap<>();
   private final Map<String,Long> tableToTimeSinceNoMigrations = new HashMap<>();
 
@@ -129,36 +119,7 @@ public class HostRegexTableLoadBalancer extends TableLoadBalancer implements Con
    */
   protected synchronized Map<String,SortedMap<TServerInstance,TabletServerStatus>>
       splitCurrentByRegex(SortedMap<TServerInstance,TabletServerStatus> current) {
-    LOG.debug("Performing pool recheck - regrouping tablet servers based on regular expressions");
-    Map<String,SortedMap<TServerInstance,TabletServerStatus>> newPools = new HashMap<>();
-    for (Entry<TServerInstance,TabletServerStatus> e : current.entrySet()) {
-      List<String> poolNames = getPoolNamesForHost(e.getKey().host());
-      for (String pool : poolNames) {
-        SortedMap<TServerInstance,TabletServerStatus> np = newPools.get(pool);
-        if (np == null) {
-          np = new TreeMap<>(current.comparator());
-          newPools.put(pool, np);
-        }
-        np.put(e.getKey(), e.getValue());
-      }
-    }
-
-    if (newPools.get(DEFAULT_POOL) == null) {
-      LOG.warn("Default pool is empty; assigning all tablet servers to the default pool");
-      SortedMap<TServerInstance,TabletServerStatus> dp = new TreeMap<>(current.comparator());
-      dp.putAll(current);
-      newPools.put(DEFAULT_POOL, dp);
-    }
-
-    pools = newPools;
-
-    LOG.trace("Pool to TabletServer mapping:");
-    if (LOG.isTraceEnabled()) {
-      for (Entry<String,SortedMap<TServerInstance,TabletServerStatus>> e : pools.entrySet()) {
-        LOG.trace("\tpool: {} -> tservers: {}", e.getKey(), e.getValue().keySet());
-      }
-    }
-    return pools;
+    return pools.splitCurrentByRegex(current, configuration);
   }
 
   /**
@@ -169,26 +130,7 @@ public class HostRegexTableLoadBalancer extends TableLoadBalancer implements Con
    * @return pool names, will return default pool if host matches more no regex
    */
   protected List<String> getPoolNamesForHost(String host) {
-    String test = host;
-    if (!isIpBasedRegex) {
-      try {
-        test = getNameFromIp(host);
-      } catch (UnknownHostException e1) {
-        LOG.error("Unable to determine host name for IP: " + host + ", setting to default pool",
-            e1);
-        return Collections.singletonList(DEFAULT_POOL);
-      }
-    }
-    List<String> pools = new ArrayList<>();
-    for (Entry<String,Pattern> e : poolNameToRegexPattern.entrySet()) {
-      if (e.getValue().matcher(test).matches()) {
-        pools.add(e.getKey());
-      }
-    }
-    if (pools.size() == 0) {
-      pools.add(DEFAULT_POOL);
-    }
-    return pools;
+    return pools.getPoolNamesForHost(host, configuration);
   }
 
   protected String getNameFromIp(String hostIp) throws UnknownHostException {
@@ -203,10 +145,7 @@ public class HostRegexTableLoadBalancer extends TableLoadBalancer implements Con
    * @return tablet server pool name (table name or DEFAULT_POOL)
    */
   protected String getPoolNameForTable(String tableName) {
-    if (tableName == null) {
-      return DEFAULT_POOL;
-    }
-    return poolNameToRegexPattern.containsKey(tableName) ? tableName : DEFAULT_POOL;
+    return pools.getPoolNameForTable(tableName, configuration);
   }
 
   /**
@@ -220,86 +159,44 @@ public class HostRegexTableLoadBalancer extends TableLoadBalancer implements Con
     if (t == null) {
       throw new RuntimeException("Table Operations cannot be null");
     }
-    Map<TableId,String> tableIdToTableNameBuilder = new HashMap<>();
-    Map<String,Pattern> poolNameToRegexPatternBuilder = new HashMap<>();
-    for (Entry<String,String> table : t.tableIdMap().entrySet()) {
-      TableId tableId = TableId.of(table.getValue());
-      tableIdToTableNameBuilder.put(tableId, table.getKey());
-      conf.getTableConfiguration(tableId).addObserver(this);
-      Map<String,String> customProps = conf.getTableConfiguration(tableId)
-          .getAllPropertiesWithPrefix(Property.TABLE_ARBITRARY_PROP_PREFIX);
-      if (customProps != null && customProps.size() > 0) {
-        for (Entry<String,String> customProp : customProps.entrySet()) {
-          if (customProp.getKey().startsWith(HOST_BALANCER_PREFIX)) {
-            if (customProp.getKey().equals(HOST_BALANCER_OOB_CHECK_KEY)
-                || customProp.getKey().equals(HOST_BALANCER_REGEX_USING_IPS_KEY)
-                || customProp.getKey().equals(HOST_BALANCER_REGEX_MAX_MIGRATIONS_KEY)
-                || customProp.getKey().equals(HOST_BALANCER_OUTSTANDING_MIGRATIONS_KEY)) {
-              continue;
-            }
-            String tableName = customProp.getKey().substring(HOST_BALANCER_PREFIX.length());
-            String regex = customProp.getValue();
-            poolNameToRegexPatternBuilder.put(tableName, Pattern.compile(regex));
-          }
-        }
-      }
+    for (String table : t.tableIdMap().values()) {
+      conf.getTableConfiguration(TableId.of(table)).addObserver(this);
     }
-
-    tableIdToTableName = ImmutableMap.copyOf(tableIdToTableNameBuilder);
-    poolNameToRegexPattern = ImmutableMap.copyOf(poolNameToRegexPatternBuilder);
-
-    String oobProperty = conf.getSystemConfiguration().get(HOST_BALANCER_OOB_CHECK_KEY);
-    if (oobProperty != null) {
-      oobCheckMillis = ConfigurationTypeHelper.getTimeInMillis(oobProperty);
-    }
-    String ipBased = conf.getSystemConfiguration().get(HOST_BALANCER_REGEX_USING_IPS_KEY);
-    if (ipBased != null) {
-      isIpBasedRegex = Boolean.parseBoolean(ipBased);
-    }
-    String migrations = conf.getSystemConfiguration().get(HOST_BALANCER_REGEX_MAX_MIGRATIONS_KEY);
-    if (migrations != null) {
-      maxTServerMigrations = Integer.parseInt(migrations);
-    }
-    String outstanding =
-        conf.getSystemConfiguration().get(HOST_BALANCER_OUTSTANDING_MIGRATIONS_KEY);
-    if (outstanding != null) {
-      this.maxOutstandingMigrations = Integer.parseInt(outstanding);
-    }
-    LOG.info("{}", this);
+    configuration = new HostRegexTableLoadBalancerConfiguration(conf, t);
   }
 
   @Override
   public String toString() {
     ToStringBuilder buf = new ToStringBuilder(this, ToStringStyle.SHORT_PREFIX_STYLE);
-    buf.append("\nTablet Out Of Bounds Check Interval", this.oobCheckMillis);
-    buf.append("\nMax Tablet Server Migrations", this.maxTServerMigrations);
-    buf.append("\nRegular Expressions use IPs", this.isIpBasedRegex);
-    buf.append("\nPools", this.poolNameToRegexPattern);
+    buf.append("\nTablet Out Of Bounds Check Interval", configuration.getOobCheckMillis());
+    buf.append("\nMax Tablet Server Migrations", configuration.getMaxTServerMigrations());
+    buf.append("\nRegular Expressions use IPs", configuration.isIpBasedRegex());
+    buf.append("\nPools", configuration.getPoolNameToRegexPattern());
     return buf.toString();
   }
 
   public Map<TableId,String> getTableIdToTableName() {
-    return tableIdToTableName;
+    return configuration.getTableIdToTableName();
   }
 
   public Map<String,Pattern> getPoolNameToRegexPattern() {
-    return poolNameToRegexPattern;
+    return configuration.getPoolNameToRegexPattern();
   }
 
   public int getMaxMigrations() {
-    return maxTServerMigrations;
+    return configuration.getMaxTServerMigrations();
   }
 
   public int getMaxOutstandingMigrations() {
-    return maxOutstandingMigrations;
+    return configuration.getMaxOutstandingMigrations();
   }
 
   public long getOobCheckMillis() {
-    return oobCheckMillis;
+    return configuration.getOobCheckMillis();
   }
 
   public boolean isIpBasedRegex() {
-    return isIpBasedRegex;
+    return configuration.isIpBasedRegex();
   }
 
   @Override
@@ -312,7 +209,8 @@ public class HostRegexTableLoadBalancer extends TableLoadBalancer implements Con
   public void getAssignments(SortedMap<TServerInstance,TabletServerStatus> current,
       Map<KeyExtent,TServerInstance> unassigned, Map<KeyExtent,TServerInstance> assignments) {
 
-    Map<String,SortedMap<TServerInstance,TabletServerStatus>> pools = splitCurrentByRegex(current);
+    Map<String,SortedMap<TServerInstance,TabletServerStatus>> currentPools =
+        splitCurrentByRegex(current);
     // group the unassigned into tables
     Map<TableId,Map<KeyExtent,TServerInstance>> groupedUnassigned = new HashMap<>();
     for (Entry<KeyExtent,TServerInstance> e : unassigned.entrySet()) {
@@ -327,12 +225,12 @@ public class HostRegexTableLoadBalancer extends TableLoadBalancer implements Con
     // Send a view of the current servers to the tables tablet balancer
     for (Entry<TableId,Map<KeyExtent,TServerInstance>> e : groupedUnassigned.entrySet()) {
       Map<KeyExtent,TServerInstance> newAssignments = new HashMap<>();
-      String tableName = tableIdToTableName.get(e.getKey());
+      String tableName = configuration.getTableIdToTableName().get(e.getKey());
       String poolName = getPoolNameForTable(tableName);
-      SortedMap<TServerInstance,TabletServerStatus> currentView = pools.get(poolName);
+      SortedMap<TServerInstance,TabletServerStatus> currentView = currentPools.get(poolName);
       if (currentView == null || currentView.size() == 0) {
         LOG.warn("No tablet servers online for table {}, assigning within default pool", tableName);
-        currentView = pools.get(DEFAULT_POOL);
+        currentView = currentPools.get(DEFAULT_POOL);
         if (currentView == null) {
           LOG.error(
               "No tablet servers exist in the default pool, unable to assign tablets for table {}",
@@ -361,7 +259,7 @@ public class HostRegexTableLoadBalancer extends TableLoadBalancer implements Con
 
     Map<String,SortedMap<TServerInstance,TabletServerStatus>> currentGrouped =
         splitCurrentByRegex(current);
-    if ((now - this.lastOOBCheck) > this.oobCheckMillis) {
+    if ((now - this.lastOOBCheck) > configuration.getOobCheckMillis()) {
       try {
         // Check to see if a tablet is assigned outside the bounds of the pool. If so, migrate it.
         for (String table : t.list()) {
@@ -406,7 +304,7 @@ public class HostRegexTableLoadBalancer extends TableLoadBalancer implements Con
                   LOG.info("Tablet {} is currently outside the bounds of the"
                       + " regex, migrating from {} to {}", ke, e.getKey(), nextTS);
                   migrationsOut.add(new TabletMigration(ke, e.getKey(), nextTS));
-                  if (migrationsOut.size() >= this.maxTServerMigrations) {
+                  if (migrationsOut.size() >= configuration.getMaxTServerMigrations()) {
                     break;
                   }
                 } else {
@@ -433,7 +331,7 @@ public class HostRegexTableLoadBalancer extends TableLoadBalancer implements Con
     }
 
     if (migrations != null && migrations.size() > 0) {
-      if (migrations.size() >= maxOutstandingMigrations) {
+      if (migrations.size() >= configuration.getMaxOutstandingMigrations()) {
         LOG.warn("Not balancing tables due to {} outstanding migrations", migrations.size());
         if (LOG.isTraceEnabled()) {
           LOG.trace("Sample up to 10 outstanding migrations: {}", Iterables.limit(migrations, 10));
@@ -467,7 +365,7 @@ public class HostRegexTableLoadBalancer extends TableLoadBalancer implements Con
 
     for (String s : tableIdMap.values()) {
       TableId tableId = TableId.of(s);
-      String tableName = tableIdToTableName.get(tableId);
+      String tableName = configuration.getTableIdToTableName().get(tableId);
       String regexTableName = getPoolNameForTable(tableName);
       SortedMap<TServerInstance,TabletServerStatus> currentView =
           currentGrouped.get(regexTableName);
@@ -490,7 +388,7 @@ public class HostRegexTableLoadBalancer extends TableLoadBalancer implements Con
       }
 
       migrationsOut.addAll(newMigrations);
-      if (migrationsOut.size() >= this.maxTServerMigrations) {
+      if (migrationsOut.size() >= configuration.getMaxTServerMigrations()) {
         break;
       }
     }
